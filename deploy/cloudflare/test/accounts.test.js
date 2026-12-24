@@ -255,3 +255,80 @@ test("a published project's slides can be asked for as a server's are", async ()
   assert.equal((await ask("/api/v1/projects/catalog.one.0/slides", { cookie: COOKIE, method: "POST", body: "{}" })).status, 405);
   assert.deepEqual(asked, []);
 });
+
+test("catalog slide published outlines are added to the project", async (t) => {
+  const URL_XML = "https://camelyon.example/annotations/tumor_002.xml";
+  const XML = '<ASAP_Annotations><Annotations><Annotation Name="Annotation 1" Type="Polygon" PartOfGroup="Tumor"><Coordinates><Coordinate Order="0" X="100" Y="100"/><Coordinate Order="1" X="200" Y="100"/><Coordinate Order="2" X="200" Y="200"/></Coordinates></Annotation></Annotations><AnnotationGroups/></ASAP_Annotations>';
+  const TAG = "one/tumour-contours";
+  const layer = {
+    prefix: "catalog-one-tumour",
+    classes: { Tumor: { name: "Tumour", color: [200, 0, 0], cell: false, stamp: { published: "Tumor", kind: "region" } } },
+    properties: {
+      objectType: "annotation",
+      isLocked: true,
+      catalogLayer: TAG,
+      catalogInfo: { title: "Tumour contours", maker: "The CAMELYON16 team", licence: "CC0-1.0" },
+      patina: { author: "The CAMELYON16 team", description: "Tumour contours from CAMELYON16" },
+    },
+  };
+  const page = LISTS["/catalog-data/one/0.json"];
+  LISTS["/catalog-data/one/0.json"] = [{ ...page[0], outlines: URL_XML }];
+  LISTS["/catalog-data/one/outlines.json"] = layer;
+  t.after(() => {
+    LISTS["/catalog-data/one/0.json"] = page;
+    delete LISTS["/catalog-data/one/outlines.json"];
+  });
+
+  // The project's own store of the slide's annotations, as the server keeps it.
+  const ID = "mine-a";
+  const kept = { type: "Feature", id: "drawn-1", geometry: { type: "Point", coordinates: [5, 5] }, properties: { name: "Mine" } };
+  const store = new Map([[ID, { revision: 1, features: { type: "FeatureCollection", features: [kept] } }]]);
+  const empty = { type: "FeatureCollection", features: [] };
+  let outlinesOk = true;
+  answer = (url, init) => {
+    if (url.host !== "accounts.example.run.app") return outlinesOk ? new Response(XML) : new Response("no", { status: 503 });
+    if (url.pathname === "/api/v1/projects/mine/slides/register") {
+      const body = JSON.parse(init.body);
+      return Response.json({ added: 1, existing: 0, failed: 0, tags: [], slides: body.slides.map((s) => ({ path: s.path, id: ID, name: s.name, existing: store.has(ID) })) });
+    }
+    if (url.pathname === `/api/v1/projects/mine/slides/${ID}/annotations`) {
+      const cur = store.get(ID) ?? { revision: 0, features: empty };
+      if (init.method === "GET") return Response.json(cur);
+      const body = JSON.parse(init.body);
+      if (body.base_revision !== cur.revision) return Response.json({ error: "conflict" }, { status: 409 });
+      store.set(ID, { revision: cur.revision + 1, features: body.features });
+      return Response.json({ revision: cur.revision + 1 });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+  const add = () => ask("/api/v1/projects/mine/slides/from-catalog", { cookie: COOKIE, method: "POST", body: JSON.stringify({ images: [SLIDE] }) });
+  const tagged = () => store.get(ID).features.features.filter((f) => f.properties.catalogLayer === TAG);
+
+  // Added: the outlines are in the project, locked and credited; the person's own stay.
+  const r = await add();
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).slides[0].id, ID, "the register answer is the server's own");
+  assert.equal(tagged().length, 1);
+  assert.equal(tagged()[0].properties.isLocked, true);
+  assert.equal(tagged()[0].properties.patina.author, "The CAMELYON16 team");
+  assert.equal(tagged()[0].properties.name, "Tumour 1");
+  assert.deepEqual(store.get(ID).features.features.find((f) => f.id === "drawn-1"), kept);
+
+  // Added again: not doubled, and the person's drawing is untouched.
+  assert.equal((await add()).status, 200);
+  assert.equal(tagged().length, 1);
+  assert.equal(store.get(ID).features.features.length, 2);
+  assert.deepEqual(store.get(ID).features.features.find((f) => f.id === "drawn-1"), kept);
+
+  // A dataset that cannot be read: the slide is still added, and the outlines come on the next add.
+  store.set(ID, { revision: 5, features: { type: "FeatureCollection", features: [kept] } });
+  outlinesOk = false;
+  asked = [];
+  const r2 = await add();
+  assert.equal(r2.status, 200);
+  assert.equal(paths().filter((p) => p.endsWith("/slides/register")).length, 1);
+  assert.equal(store.get(ID).revision, 5, "nothing saved without the outlines");
+  outlinesOk = true;
+  assert.equal((await add()).status, 200);
+  assert.equal(tagged().length, 1);
+});

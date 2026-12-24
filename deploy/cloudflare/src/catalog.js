@@ -46,14 +46,34 @@ export async function catalogProject(env, id) {
   return slides && dataset ? { id, dataset, page: Number(m[2]), slides } : null;
 }
 
-/** What a project of someone's own keeps of a catalog slide: `{ dataset, uri,
- * name, case, metadata }`; null when it is not one this site may show. */
-export async function catalogSource(env, image) {
+/** A catalog slide and its page: `{ at, p, s }`, or null when it is not one
+ * this site may show. */
+async function found(env, image) {
   const at = await catalogImage(env, image);
   const p = at && (await catalogProject(env, `catalog.${at.dataset}.${at.page}`));
   const s = p?.slides.find((x) => x.image === image);
-  if (!s) return null;
+  return s ? { at, p, s } : null;
+}
+
+/** What a project of someone's own keeps of a catalog slide: `{ dataset, uri,
+ * name, case, metadata }`; null when it is not one this site may show. */
+export async function catalogSource(env, image) {
+  const f = await found(env, image);
+  if (!f) return null;
+  const { at, p, s } = f;
   return { dataset: at.dataset, uri: at.uri, name: s.name, case: s.case, metadata: facts(p, s) };
+}
+
+/** The outlines published with a catalog slide, as a project keeps them:
+ * `{ tag, features }`, the features tagged with their layer (`catalogLayer`)
+ * so that adding them again replaces them. Null when the slide has none, or
+ * they cannot be read now. */
+export async function catalogDrawn(env, image) {
+  const f = await found(env, image);
+  if (!f?.s.outlines) return null;
+  const layer = await list(env, `${f.at.dataset}/outlines.json`);
+  const drawn = layer && (await outlines(layer, f.s));
+  return drawn && { tag: layer.properties.catalogLayer, features: drawn.features };
 }
 
 const ACCESS = { user: "", owner: "catalog", group: "catalog", level: "read-only", role: "member", admin: false };

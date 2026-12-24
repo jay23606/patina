@@ -111,8 +111,28 @@ async function projects(request, env, published) {
   return new Response(JSON.stringify(list), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
+/** Put a catalog slide's published outlines on its slide in the project, as
+ * the desktop app does: the layer's features (tagged `catalogLayer`) are
+ * replaced, and everything else on the slide is kept as it is. A failure is
+ * logged, not raised: the slide is in the project already. */
+async function addOutlines(request, env, project, slide, drawn) {
+  const path = `/api/v1/projects/${project}/slides/${slide}/annotations`;
+  try {
+    const got = await pass(request, env, path, { method: "GET" });
+    if (!got.ok) throw new Error(`reading annotations: ${got.status}`);
+    const stored = await got.json();
+    const kept = (stored.features?.features ?? []).filter((f) => f.properties?.catalogLayer !== drawn.tag);
+    const features = { type: "FeatureCollection", features: [...kept, ...drawn.features] };
+    const put = await pass(request, env, path, { method: "PUT", body: JSON.stringify({ features, base_revision: stored.revision }) });
+    if (!put.ok) throw new Error(`saving annotations: ${put.status}`);
+  } catch (e) {
+    console.error(`outlines of ${slide}: ${e.message}`);
+  }
+}
+
 /** `POST /projects/ID/slides/from-catalog {images: [...]}`: add slides of the
- * catalog, by image id, with what the catalog says of them. */
+ * catalog, by image id, with what the catalog says of them, and the outlines
+ * published with them. */
 async function fromCatalog(request, env, project, site) {
   const { images } = await request.json().catch(() => ({}));
   if (!Array.isArray(images) || !images.length || images.length > AT_ONCE || !images.every((i) => /^[0-9a-f]{20}$/.test(i))) {
@@ -123,16 +143,29 @@ async function fromCatalog(request, env, project, site) {
   const [{ dataset }] = found;
   if (found.some((s) => s.dataset !== dataset)) return problem(400, "bad_request", "add one dataset's slides at a time");
   const slides = found.map(({ uri, name, case: of, metadata }) => ({ path: uri, name, ...(of ? { case: of } : {}), metadata }));
-  return pass(request, env, `/api/v1/projects/${project}/slides/register`, {
+  const res = await pass(request, env, `/api/v1/projects/${project}/slides/register`, {
     method: "POST",
     body: JSON.stringify({ slides, source: `catalog:${dataset}` }),
   });
+  if (!res.ok) return res;
+  const registered = await res.json();
+  // Each slide's id in the project, by its address; a slide that failed has none.
+  const ids = new Map((registered.slides ?? []).filter((s) => s.id && !s.error).map((s) => [s.path.trim(), s.id]));
+  await Promise.all(
+    images.map(async (image, i) => {
+      const slide = ids.get(found[i].uri.trim());
+      const drawn = slide && (await site.catalogDrawn(image));
+      if (drawn) await addOutlines(request, env, project, slide, drawn);
+    }),
+  );
+  return Response.json(registered, { status: res.status, headers: { "cache-control": "no-store" } });
 }
 
 /** The answer to an API request that is about accounts, or null when it is
  * the site's own to answer. `site.published(path)` reads a published JSON
  * answer; `site.isPublic(id)` says whether a project is the site's own;
- * `site.catalogSlide(image)` is what the catalog says of a slide, or null. */
+ * `site.catalogSlide(image)` is what the catalog says of a slide, or null;
+ * `site.catalogDrawn(image)` is the outlines published with it, or null. */
 export async function accounts(request, env, path, site) {
   if (!accountsOn(env)) return null;
   if (SIGNING_IN.test(path) && request.method === "GET") return pass(request, env);
